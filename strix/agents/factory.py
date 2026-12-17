@@ -22,6 +22,7 @@ from strix.agents.prompt import render_system_prompt
 from strix.config import load_settings
 from strix.config.tool_call_arguments import describe_malformed_arguments
 from strix.core.action_approvals import check_action, separate_tool_timeout
+from strix.core.agent_processes import tag_command
 from strix.tools.agents_graph.tools import (
     agent_finish,
     create_agent,
@@ -398,7 +399,7 @@ def _configure_filesystem_tools(
             setattr(
                 toolset,
                 name,
-                _with_bounded_result(
+                _function_tool_with_error_result(
                     _with_strictness(_with_coerced_arguments(tool), strict_schemas)
                 ),
             )
@@ -535,6 +536,13 @@ def _wrap_exec_command(tool: FunctionTool) -> FunctionTool:
             blocked = await check_action(ctx, "exec_command", cast("dict[str, Any]", parsed))
             if blocked is not None:
                 return blocked
+            if isinstance(parsed.get("cmd"), str):
+                context = getattr(ctx, "context", None)
+                agent_id = context.get("agent_id") if isinstance(context, dict) else None
+                login = parsed.get("login", True) is not False
+                tagged = tag_command(parsed["cmd"], parsed["shell"], agent_id, login=login)
+                if tagged != parsed["cmd"]:
+                    raw_input = json.dumps({**parsed, "cmd": tagged, "login": False})
         try:
             result = await invoke_tool(ctx, raw_input)
         except ValidationError as exc:
@@ -581,9 +589,7 @@ def _wrap_write_stdin(tool: FunctionTool) -> FunctionTool:
     return tool
 
 
-def _configure_shell_tools(
-    toolset: Any, *, chat_completions: bool, strict_schemas: bool = True
-) -> None:
+def _configure_shell_tools(toolset: Any, *, strict_schemas: bool = True) -> None:
     for name, tool in vars(toolset).items():
         if not isinstance(tool, FunctionTool):
             continue
@@ -592,16 +598,12 @@ def _configure_shell_tools(
             wrapped = _wrap_exec_command(wrapped)
         elif tool.name == "write_stdin":
             wrapped = _wrap_write_stdin(wrapped)
-        if chat_completions:
-            wrapped = _function_tool_with_error_result(wrapped)
-        setattr(toolset, name, wrapped)
+        setattr(toolset, name, _function_tool_with_error_result(wrapped))
 
 
-def _make_shell_configurator(*, chat_completions: bool, strict_schemas: bool) -> Any:
+def _make_shell_configurator(*, strict_schemas: bool) -> Any:
     def configure(toolset: Any) -> None:
-        _configure_shell_tools(
-            toolset, chat_completions=chat_completions, strict_schemas=strict_schemas
-        )
+        _configure_shell_tools(toolset, strict_schemas=strict_schemas)
 
     return configure
 
@@ -914,7 +916,6 @@ def build_strix_agent(
             ),
             Shell(
                 configure_tools=_make_shell_configurator(
-                    chat_completions=chat_completions_tools,
                     strict_schemas=strict_tool_schemas,
                 ),
             ),
